@@ -7,6 +7,7 @@ import urllib.request
 import lzma
 import os
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -39,6 +40,18 @@ ID_CANDIDATES = {
 
 def normalize_name(value: str) -> str:
     return str(value).strip().lower().replace(" ", "_")
+
+
+def resolve_column(df: pd.DataFrame, requested: Optional[str]):
+    if requested is None:
+        return None
+    if requested in df.columns:
+        return requested
+    requested_norm = normalize_name(requested)
+    for col in df.columns:
+        if normalize_name(col) == requested_norm:
+            return col
+    return None
 
 
 def download_rda(url: str, dest: Path) -> None:
@@ -75,7 +88,26 @@ def load_rda(path: Path) -> dict:
         return dfs
     except Exception as exc:
         print(f"[data] pyreadr failed: {exc}")
-        return load_rda_with_rpy2(actual_path)
+        with suppress_native_stderr():
+            return load_rda_with_rpy2(actual_path)
+
+
+@contextmanager
+def suppress_native_stderr():
+    try:
+        stderr_fd = sys.stderr.fileno()
+        saved_fd = os.dup(stderr_fd)
+    except Exception:
+        yield
+        return
+
+    try:
+        with open(os.devnull, "w", encoding="utf-8") as devnull:
+            os.dup2(devnull.fileno(), stderr_fd)
+            yield
+    finally:
+        os.dup2(saved_fd, stderr_fd)
+        os.close(saved_fd)
 
 
 def load_rda_with_rpy2(path: Path) -> dict:
@@ -148,7 +180,9 @@ def ensure_r_home() -> None:
     for cand in candidates:
         try:
             output = subprocess.check_output(
-                [str(cand), "-e", "cat(R.home())"], text=True
+                [str(cand), "-e", "cat(R.home())"],
+                text=True,
+                stderr=subprocess.DEVNULL,
             ).strip()
             if output:
                 os.environ["R_HOME"] = output
@@ -181,8 +215,9 @@ def maybe_decompress_xz(path: Path) -> Path:
 
 
 def find_label_col(df: pd.DataFrame, label_col: Optional[str]) -> Optional[str]:
-    if label_col and label_col in df.columns:
-        return label_col
+    requested = resolve_column(df, label_col)
+    if requested is not None:
+        return requested
     for col in df.columns:
         if normalize_name(col) in LABEL_CANDIDATES:
             return col
@@ -204,8 +239,12 @@ def choose_feature_df(dfs: dict) -> str:
 def find_merge_key(
     features: pd.DataFrame, meta: pd.DataFrame, id_col: Optional[str]
 ) -> Tuple[Optional[str], Optional[str]]:
-    if id_col and id_col in features.columns and id_col in meta.columns:
-        return id_col, "column"
+    requested_feature_col = resolve_column(features, id_col)
+    requested_meta_col = resolve_column(meta, id_col)
+    if requested_feature_col is not None and requested_meta_col is not None:
+        return (requested_feature_col, requested_meta_col), "column"
+    if requested_meta_col is not None and overlap_count(features.index, meta[requested_meta_col]) > 0:
+        return requested_meta_col, "left_index_right_column"
     if features.index.equals(meta.index):
         return None, "index"
 
@@ -213,10 +252,37 @@ def find_merge_key(
     if common:
         for cand in ID_CANDIDATES:
             for col in common:
-                if normalize_name(col) == cand:
-                    return col, "column"
-        return sorted(common)[0], "column"
+                if normalize_name(col) == cand and overlap_count(features[col], meta[col]) > 0:
+                    return (col, col), "column"
+        scored_common = [
+            (overlap_count(features[col], meta[col]), normalize_name(col), col)
+            for col in common
+        ]
+        scored_common = [item for item in scored_common if item[0] > 0]
+        if scored_common:
+            scored_common.sort(key=lambda item: (-item[0], item[1]))
+            return (scored_common[0][2], scored_common[0][2]), "column"
+    scored_meta_cols = [
+        (overlap_count(features.index, meta[col]), normalize_name(col), col)
+        for col in meta.columns
+    ]
+    scored_meta_cols = [item for item in scored_meta_cols if item[0] > 0]
+    if scored_meta_cols:
+        scored_meta_cols.sort(key=lambda item: (-item[0], item[1]))
+        return scored_meta_cols[0][2], "left_index_right_column"
     return None, None
+
+
+def overlap_count(left, right) -> int:
+    left_values = set(
+        pd.Series(left).dropna().astype(str).str.strip().loc[lambda s: s != ""]
+    )
+    if not left_values:
+        return 0
+    right_values = set(
+        pd.Series(right).dropna().astype(str).str.strip().loc[lambda s: s != ""]
+    )
+    return len(left_values & right_values)
 
 
 def build_dataframe(
@@ -269,12 +335,23 @@ def build_dataframe(
         merged = feature_df.join(meta_df[[meta_label]], how="inner")
         return merged, meta_label
     if key_type == "column":
+        left_key, right_key = key
         left = feature_df.copy()
+        right = meta_df[[right_key, meta_label]].copy()
+        left[left_key] = left[left_key].astype(str).str.strip()
+        right[right_key] = right[right_key].astype(str).str.strip()
+        merged = left.merge(right, left_on=left_key, right_on=right_key, how="inner")
+        return merged, meta_label
+    if key_type == "left_index_right_column":
+        left_join_key = "__feature_index__"
+        while left_join_key in feature_df.columns:
+            left_join_key = f"_{left_join_key}"
+        left = feature_df.copy()
+        left[left_join_key] = feature_df.index.astype(str).str.strip()
         right = meta_df[[key, meta_label]].copy()
-        if left[key].dtype != right[key].dtype:
-            left[key] = left[key].astype(str)
-            right[key] = right[key].astype(str)
-        merged = left.merge(right, on=key, how="inner")
+        right[key] = right[key].astype(str).str.strip()
+        merged = left.merge(right, left_on=left_join_key, right_on=key, how="inner")
+        merged = merged.drop(columns=[left_join_key, key], errors="ignore")
         return merged, meta_label
 
     raise ValueError("Could not find a join key. Use --id-col to specify it.")
@@ -337,16 +414,24 @@ def find_label_col_by_values(
     df: pd.DataFrame, pos_label: str, neg_label: str
 ) -> Optional[str]:
     pos_set, neg_set = build_label_sets(pos_label, neg_label)
+    exact_pos = pos_label.strip().lower() if pos_label else None
+    exact_neg = neg_label.strip().lower() if neg_label else None
+    candidates = []
     for col in df.columns:
         series = df[col]
-        if not pd.api.types.is_object_dtype(series) and not pd.api.types.is_categorical_dtype(series):
+        is_categorical = isinstance(series.dtype, pd.CategoricalDtype)
+        if not pd.api.types.is_object_dtype(series) and not is_categorical:
             continue
         values = series.dropna().astype(str).str.strip().str.lower().unique().tolist()
         if len(values) == 0 or len(values) > 20:
             continue
         if any(v in pos_set for v in values) and any(v in neg_set for v in values):
-            return col
-    return None
+            exact_matches = int(exact_pos in values) + int(exact_neg in values)
+            candidates.append((exact_matches, col))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: -item[0])
+    return candidates[0][1]
 
 
 def prepare_features(
@@ -355,6 +440,8 @@ def prepare_features(
     y_raw = df[label_col]
     X = df.drop(columns=[label_col], errors="ignore")
     X = X.select_dtypes(include=[np.number])
+    if X.shape[0] == 0:
+        raise ValueError("No samples available after joining features and metadata.")
     if X.shape[1] == 0:
         raise ValueError("No numeric feature columns found.")
     X = X.astype(np.float32)
@@ -383,11 +470,9 @@ def build_model(name: str, seed: int):
         from sklearn.linear_model import LogisticRegression
 
         return LogisticRegression(
-            penalty="l2",
             solver="saga",
             max_iter=5000,
             class_weight="balanced",
-            n_jobs=1,
             random_state=seed,
         )
     if name == "rf":
@@ -408,6 +493,12 @@ def ensure_output_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
+def configure_matplotlib(output_dir: Path) -> None:
+    mpl_config_dir = output_dir / ".matplotlib"
+    ensure_output_dir(mpl_config_dir)
+    os.environ.setdefault("MPLCONFIGDIR", str(mpl_config_dir))
+
+
 def save_metrics(output_dir: Path, payload: dict) -> None:
     ensure_output_dir(output_dir)
     with open(output_dir / "metrics.json", "w", encoding="utf-8") as handle:
@@ -419,6 +510,9 @@ def save_metrics(output_dir: Path, payload: dict) -> None:
 
 
 def plot_roc(output_dir: Path, fpr, tpr) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
     import matplotlib.pyplot as plt
 
     ensure_output_dir(output_dir)
@@ -447,6 +541,9 @@ def run_shap(
         print("[shap] SHAP not available, skipping.")
         return
 
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
     import matplotlib.pyplot as plt
 
     ensure_output_dir(output_dir)
@@ -517,6 +614,7 @@ def main() -> None:
     args = parse_args()
     data_dir = Path(args.data_dir)
     output_dir = Path(args.output_dir)
+    configure_matplotlib(output_dir)
 
     if args.rda_path:
         rda_path = Path(args.rda_path)
